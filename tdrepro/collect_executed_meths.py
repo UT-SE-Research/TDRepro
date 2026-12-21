@@ -17,9 +17,13 @@ for package in root.findall("package"):
     package_name = package.get("name")
     for clazz in package.findall("class"):
         class_name = clazz.get("name").replace("/", ".")
+        # Source file of this class, e.g. Flowables.java for Flowables$4
+        source_file = clazz.get("sourcefilename", "")
         for method in clazz.findall("method"):
             method_name = method.get("name")
             desc = method.get("desc")
+            # First source line of the method's bytecode, e.g. 306 for Flowables$4.run
+            first_line = method.get("line", "")
             # Determine if the method was executed
             line_counter = method.find("counter[@type='LINE']")
 
@@ -37,7 +41,8 @@ for package in root.findall("package"):
             if covered > 0:
                 executed_methods.append([
                     package_name, class_name, method_name, desc,
-                    covered, total, f"{pct:.1f}%"
+                    covered, total, f"{pct:.1f}%",
+                    first_line, source_file
                 ])
             
             '''for counter in line_counters:
@@ -50,14 +55,15 @@ for package in root.findall("package"):
 executed_meth_csv = slug+"_"+module_with_underscore+"_"+test_name+"_executed_methods.csv"
 with open(executed_meth_csv, "w", newline="") as f:
     writer = csv.writer(f)
-    writer.writerow(["Package", "Class", "Method", "Descriptor", "Lines Covered", "Total Lines", "Coverage %"])
+    writer.writerow(["Package", "Class", "Method", "Descriptor", "Lines Covered", "Total Lines", "Coverage %",
+                     "First Line", "Source File"])
     writer.writerows(executed_methods)
 
 
 def count_total_tokens(methods):
     import re
     total = 0
-    for _, _, _, desc, _, _, _ in methods:
+    for _, _, _, desc, *_ in methods:
         print('***desc=', desc)
         tokens = re.findall(r'\w+', desc)
         total += len(tokens)
