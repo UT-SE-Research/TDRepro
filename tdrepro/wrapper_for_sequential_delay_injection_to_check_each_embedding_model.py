@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 from modify_java_file import inject_sleep_before_line
+from method_body_lines import get_method_body_lines
 import re
 import time
 import sys
@@ -206,7 +207,11 @@ with open(input_csv, newline='') as inf:
 
                         # Iterate through each line inside the method body (exclude signature and closing brace)
                         #for line_no in range(start_line + 1, end_line):
-                        for idx, line_no in enumerate(range(start_line + 2, end_line)):
+                        body_lines = get_method_body_lines(java_file_path, start_line, end_line)
+                        # first statement of the body .. line before the closing brace
+                        body_range = range(*body_lines) if body_lines else range(0)
+                        print('LineRange', line_range, '-> body lines', list(body_range))
+                        for idx, line_no in enumerate(body_range):
                             print("line_no=", line_no)
                             failure_count = 0
                             iteration_count += 1
