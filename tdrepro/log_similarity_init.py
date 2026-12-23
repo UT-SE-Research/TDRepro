@@ -3,6 +3,80 @@ from get_similarity_score_stacktrace import semantic_similarity_score, sanitize_
 import sys
 import re
 import csv
+
+# Frames printed by delay-injection tools; a normal test run never prints them
+TOOL_FRAME_RE = re.compile(r"edu\.utexas\.ece\.flakesync\.|edu\.gmu\.swe\.flaky\.")
+# A line that starts an exception: "pkg.SomeException: msg", "Caused by: ...", 'Exception in thread "x" ...'
+EXCEPTION_LINE_RE = re.compile(r'^\s*(?:Exception in thread "[^"]*"\s*)?(?:Caused by:\s*)?'
+                               r'(?:[a-zA-Z_$][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable)\b')
+STACK_LINE_RE = re.compile(r"^\s*(?:at\s|\.\.\.\s*\d+\s+more|Caused by:)")
+# Application log lines (logback/log4j/slf4j/java.util.logging); Maven's own "[INFO] ..." lines are kept
+APP_LOG_LINE_RES = [
+    re.compile(r"^\s*\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}:\d{2}"),                      # 2026-10-11 17:38:06.763 INFO ...
+    re.compile(r"^\s*\d{1,2}:\d{2}:\d{2}[.,]\d+"),                                      # 17:31:40.989 [thread] ERROR ...
+    re.compile(r"^\s*\[[^\]]+\]\s+(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\s"),     # [main] INFO org.eclipse.jetty ...
+    re.compile(r"^\s*[A-Z][a-z]{2} \d{1,2}, \d{4} \d{1,2}:\d{2}:\d{2} (?:AM|PM)\b"),    # Oct 11, 2026 7:32:26 PM com.hazelcast...
+    re.compile(r"^\s*(?:SEVERE|WARNING|INFO|CONFIG|FINE|FINER|FINEST): "),               # INFO: Loading 'hazelcast.xml'
+    re.compile(r"^\s*(?:SLF4J|log4j):"),
+]
+# A cluster membership block printed by Hazelcast without a logger prefix:
+#   "Members [1] {" / "Members {size:1, ver:1} [", then "Member [IP]:port - uuid this" lines, then "}" or "]"
+MEMBERS_START_RE = re.compile(r"^\s*Members\s*(?:\[\d+\]\s*\{|\{size:.*\[)\s*$")
+MEMBERS_END_RE = re.compile(r"^\s*[}\]]\s*$")
+# Values that differ on every run: random ids/UUIDs and epoch-millisecond timestamps
+VOLATILE_VALUE_RES = [
+    (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<ID>"),
+    (re.compile(r"\b[0-9a-fA-F]{32}\b"), "<ID>"),
+    (re.compile(r"\b1\d{12}\b"), "<TIME>"),
+]
+
+
+def removeUnnecessaryParts(log_text):
+    """
+    Remove text that is not part of the test failure, so that two logs of the same failure compare as similar:
+      * stack traces printed by a delay-injection tool before the test result (e.g. FlakeSync's agent prints
+        "java.lang.InterruptedException: sleep interrupted ... at edu.utexas.ece.flakesync.agent.Utility.delay")
+      * single tool frames inside the test failure's own stack trace
+      * application log lines (timestamps, thread names, IP addresses, ports)
+      * Hazelcast cluster membership blocks ("Members [1] { ... }")
+    and replace values that differ on every run (random ids, UUIDs, epoch-millisecond times) with placeholders
+    """
+    if not isinstance(log_text, str):
+        log_text = "\n".join(log_text)
+    lines = log_text.splitlines()
+    kept = []
+    seen_test_result = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if "<<< FAILURE" in line or "<<< ERROR" in line or "Tests run:" in line:
+            seen_test_result = True
+        # an exception printed before the test result whose stack trace contains a tool frame: drop it all
+        if not seen_test_result and EXCEPTION_LINE_RE.match(line):
+            j = i + 1
+            while j < len(lines) and STACK_LINE_RE.match(lines[j]):
+                j += 1
+            if any(TOOL_FRAME_RE.search(l) for l in lines[i:j]):
+                i = j
+                continue
+        # a Hazelcast membership block: drop it up to its closing bracket
+        if MEMBERS_START_RE.match(line):
+            j = i + 1
+            while j < len(lines) and j - i <= 50 and not MEMBERS_END_RE.match(lines[j]):
+                j += 1
+            if j < len(lines) and MEMBERS_END_RE.match(lines[j]):
+                i = j + 1
+                continue
+        if TOOL_FRAME_RE.search(line) or any(rx.match(line) for rx in APP_LOG_LINE_RES):
+            i += 1
+            continue
+        kept.append(line)
+        i += 1
+    cleaned = "\n".join(kept)
+    for rx, placeholder in VOLATILE_VALUE_RES:
+        cleaned = rx.sub(placeholder, cleaned)
+    return cleaned
+
 def extract_block(path, test):
     test_class = test.split("#", 1)[0]
     
@@ -97,11 +171,23 @@ if __name__ == "__main__":
     baseline_failures, mvn_log_now = read_panda(baseline_log, "tmp-rq2-log.csv")
     #print(f"Found {len(baseline_failures)} baseline failure(s) to check against.")
 
+    mvn_log_raw = mvn_log_now
     mvn_log_now = sanitize_stacktrace(mvn_log_now)
     
     matched = False
     for idx, baseline in enumerate(baseline_failures):
         print(f"--- Checking baseline failure #{idx + 1} ---")
+
+        # 1) Compare the two logs after removing the parts that are not about the failure
+        cleaned_score = semantic_similarity_score(sanitize_stacktrace(removeUnnecessaryParts(baseline)),
+                                                  sanitize_stacktrace(removeUnnecessaryParts(mvn_log_raw)))
+        print("***cleaned_score=", cleaned_score)
+        if cleaned_score is not None and cleaned_score >= 0.9:
+            print(f"Matched (cleaned logs, against baseline failure #{idx + 1})")
+            matched = True
+            break
+
+        # 2) Otherwise compare the full logs, as before
         baseline = sanitize_stacktrace(baseline)
         print("***mvn_log=", mvn_log_now)
         print("***baseline_log=", baseline)
