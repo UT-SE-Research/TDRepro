@@ -19,6 +19,16 @@ APP_LOG_LINE_RES = [
     re.compile(r"^\s*(?:SEVERE|WARNING|INFO|CONFIG|FINE|FINER|FINEST): "),               # INFO: Loading 'hazelcast.xml'
     re.compile(r"^\s*(?:SLF4J|log4j):"),
 ]
+# A cluster membership block printed by Hazelcast without a logger prefix:
+#   "Members [1] {" / "Members {size:1, ver:1} [", then "Member [IP]:port - uuid this" lines, then "}" or "]"
+MEMBERS_START_RE = re.compile(r"^\s*Members\s*(?:\[\d+\]\s*\{|\{size:.*\[)\s*$")
+MEMBERS_END_RE = re.compile(r"^\s*[}\]]\s*$")
+# Values that differ on every run: random ids/UUIDs and epoch-millisecond timestamps
+VOLATILE_VALUE_RES = [
+    (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<ID>"),
+    (re.compile(r"\b[0-9a-fA-F]{32}\b"), "<ID>"),
+    (re.compile(r"\b1\d{12}\b"), "<TIME>"),
+]
 
 
 def removeUnnecessaryParts(log_text):
@@ -28,6 +38,8 @@ def removeUnnecessaryParts(log_text):
         "java.lang.InterruptedException: sleep interrupted ... at edu.utexas.ece.flakesync.agent.Utility.delay")
       * single tool frames inside the test failure's own stack trace
       * application log lines (timestamps, thread names, IP addresses, ports)
+      * Hazelcast cluster membership blocks ("Members [1] { ... }")
+    and replace values that differ on every run (random ids, UUIDs, epoch-millisecond times) with placeholders
     """
     if not isinstance(log_text, str):
         log_text = "\n".join(log_text)
@@ -47,12 +59,23 @@ def removeUnnecessaryParts(log_text):
             if any(TOOL_FRAME_RE.search(l) for l in lines[i:j]):
                 i = j
                 continue
+        # a Hazelcast membership block: drop it up to its closing bracket
+        if MEMBERS_START_RE.match(line):
+            j = i + 1
+            while j < len(lines) and j - i <= 50 and not MEMBERS_END_RE.match(lines[j]):
+                j += 1
+            if j < len(lines) and MEMBERS_END_RE.match(lines[j]):
+                i = j + 1
+                continue
         if TOOL_FRAME_RE.search(line) or any(rx.match(line) for rx in APP_LOG_LINE_RES):
             i += 1
             continue
         kept.append(line)
         i += 1
-    return "\n".join(kept)
+    cleaned = "\n".join(kept)
+    for rx, placeholder in VOLATILE_VALUE_RES:
+        cleaned = rx.sub(placeholder, cleaned)
+    return cleaned
 
 def extract_block(path, test):
     test_class = test.split("#", 1)[0]
